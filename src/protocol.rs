@@ -24,6 +24,8 @@ pub struct Status {
     pub wco: Point,
     pub position_known: bool,
     pub wco_known: bool,
+    pub probe_active: bool,
+    pub position_has_z: bool,
     pub line: Option<usize>,
     pub feed_override: f64,
     pub override_at: Option<Instant>,
@@ -45,6 +47,8 @@ impl Default for Status {
             wco: Point::default(),
             position_known: false,
             wco_known: false,
+            probe_active: false,
+            position_has_z: false,
             line: None,
             feed_override: 1.0,
             override_at: None,
@@ -80,19 +84,32 @@ impl Status {
         self.file = None;
         self.file_percent = None;
         self.planner_free = None;
+        self.probe_active = false;
+        self.position_has_z = false;
         let scale = if inches { 25.4 } else { 1.0 };
         let mut mpos = None;
         let mut wpos = None;
         for part in parts {
             if let Some(v) = part.strip_prefix("MPos:") {
+                self.position_has_z = v
+                    .split(',')
+                    .nth(2)
+                    .is_some_and(|z| z.parse::<f64>().is_ok_and(f64::is_finite));
                 mpos = point(v, scale);
             }
             if let Some(v) = part.strip_prefix("WPos:") {
+                self.position_has_z = v
+                    .split(',')
+                    .nth(2)
+                    .is_some_and(|z| z.parse::<f64>().is_ok_and(f64::is_finite));
                 wpos = point(v, scale);
             }
             if let Some(v) = part.strip_prefix("WCO:").and_then(|v| point(v, scale)) {
                 self.wco = v;
                 self.wco_known = true;
+            }
+            if let Some(pins) = part.strip_prefix("Pn:") {
+                self.probe_active = pins.contains(['P', 'T']);
             }
             if let Some(v) = part.strip_prefix("Ln:") {
                 self.line = v.parse().ok();
@@ -154,6 +171,36 @@ impl Status {
         true
     }
 }
+pub fn reported_g54(line: &str, inches: bool) -> Option<Point> {
+    let coords = line.strip_prefix("[G54:")?.strip_suffix(']')?;
+    coords
+        .split(',')
+        .nth(2)?
+        .parse::<f64>()
+        .ok()
+        .filter(|z| z.is_finite())?;
+    point(coords, if inches { 25.4 } else { 1.0 })
+}
+
+pub fn probe_result(line: &str, inches: bool) -> Option<Result<Point>> {
+    let body = line.strip_prefix("[PRB:")?;
+    Some((|| {
+        let (coordinates, hit) = body
+            .strip_suffix(']')
+            .and_then(|s| s.rsplit_once(':'))
+            .context("Malformed FluidNC probe reply")?;
+        ensure!(hit == "1", "Probe did not contact the plate");
+        ensure!(
+            coordinates
+                .split(',')
+                .nth(2)
+                .is_some_and(|z| z.parse::<f64>().is_ok_and(f64::is_finite)),
+            "Probe reply omitted Z"
+        );
+        point(coordinates, if inches { 25.4 } else { 1.0 }).context("Invalid probe position")
+    })())
+}
+
 fn point(s: &str, scale: f64) -> Option<Point> {
     let mut v = s
         .split(',')

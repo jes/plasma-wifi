@@ -54,12 +54,23 @@ impl TimeParts {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct ArcGeometry {
+    pub center: Point,
+    pub radius: f64,
+    pub sweep: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct Block {
     pub n: usize,
     pub source: usize,
     pub code: String,
     pub program_pause: bool,
+    pub motion: u8,
+    pub arc: Option<ArcGeometry>,
+    pub feed_mm: f64,
+    pub position: Point,
     pub pause_message: Option<String>,
     pub path: Vec<Point>,
     pub rapid: bool,
@@ -207,17 +218,17 @@ impl Default for ParseOptions {
 }
 
 #[derive(Clone, Debug)]
-struct Word {
-    letter: char,
-    value: f64,
+pub(crate) struct Word {
+    pub letter: char,
+    pub value: f64,
     text: String,
-    original_text: String,
+    pub original_text: String,
     original_value: f64,
 }
 
 /// Compact words before analysis so the preview and timing match the uploaded coordinates.
 /// None means the syntax must be passed through without preview interpretation.
-fn words(line: &str) -> Result<Option<Vec<Word>>> {
+pub(crate) fn words(line: &str) -> Result<Option<Vec<Word>>> {
     let mut clean = String::new();
     let mut depth = 0;
     for c in line.chars() {
@@ -556,10 +567,11 @@ impl Parser {
             }
         }
         if get('Z').is_some() && !self.warnings.iter().any(|s| s.starts_with("Z moves")) {
-            self.warnings.push("Z moves are preserved in the controller file; this machine has no physical Z axis. Configure CAM for plasma/XY cutting.".into());
+            self.warnings.push("Z moves are preserved in the controller file. Check the job’s Z setup before running.".into());
         }
         let mut time = TimeParts::default();
         let mut path = Vec::new();
+        let mut arc = None;
         let mut rapid = false;
         let movement = !no_motion
             && (get('X').is_some()
@@ -629,6 +641,11 @@ impl Parser {
                     );
                     angle += angle.signum() * (turns - 1.0).max(0.0) * TAU;
                 }
+                arc = Some(ArcGeometry {
+                    center,
+                    radius: r,
+                    sweep: angle,
+                });
                 length = (r * angle.abs()).hypot(target.z - start.z);
                 let segments = ((angle.abs() / (0.05f64.min((0.1 / r).sqrt() * 2.0))).ceil()
                     as usize)
@@ -684,7 +701,9 @@ impl Parser {
             }
             self.position = target;
         }
-        self.push_block(source, code, path, rapid, time, end)
+        self.push_block(source, code, path, rapid, time, end)?;
+        self.blocks.last_mut().unwrap().arc = arc;
+        Ok(())
     }
 
     fn push_block(
@@ -710,6 +729,10 @@ impl Parser {
             source,
             code,
             program_pause: false,
+            motion: self.motion,
+            arc: None,
+            feed_mm: self.feed,
+            position: self.position,
             pause_message: None,
             path: if self.ended { Vec::new() } else { path },
             rapid,

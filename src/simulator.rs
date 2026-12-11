@@ -33,6 +33,8 @@ struct Machine {
     file: String,
     files: BTreeMap<String, Vec<u8>>,
     program: Option<Program>,
+    running_file: String,
+    probe_active: bool,
     stream: VecDeque<StreamMove>,
     block: usize,
     block_seconds: f64,
@@ -202,15 +204,17 @@ impl Machine {
             .unwrap_or_default();
         let file = if let Some(p) = &self.program {
             format!(
-                "|SD:{:.2},/localfs/plasma.nc",
-                self.block as f64 / p.blocks.len() as f64 * 100.0
+                "|SD:{:.2},/localfs/{}",
+                self.block as f64 / p.blocks.len() as f64 * 100.0,
+                self.running_file
             )
         } else {
             String::new()
         };
         let scale = if self.inches { 25.4 } else { 1.0 };
+        let pins = if self.probe_active { "|Pn:P" } else { "" };
         format!(
-            "<{}|MPos:{:.4},{:.4},{:.4}{wco}{line}|Bf:{},128|FS:{:.0},{}{overrides}{file}>\n",
+            "<{}|MPos:{:.4},{:.4},{:.4}{wco}{line}|Bf:{},128|FS:{:.0},{}{overrides}{pins}{file}>\n",
             self.state(),
             (self.position.x + self.wco.x) / scale,
             (self.position.y + self.wco.y) / scale,
@@ -310,9 +314,11 @@ impl Machine {
         }
         let dx = (first.target.x - self.position.x) / distance;
         let dy = (first.target.y - self.position.y) / distance;
-        // Match the X/Y acceleration (100 mm/s²) and maximum rate reported by
-        // this simulator. Look ahead through buffered collinear jog packets.
-        let acceleration = 100.0 / dx.abs().max(dy.abs()).max(1e-9);
+        let dz = (first.target.z - self.position.z) / distance;
+        // Match the configured axis acceleration and maximum rate. Look ahead
+        // through buffered collinear jog packets.
+        let limiting_component = dx.abs().max(dy.abs()).max(dz.abs());
+        let acceleration = 100.0 / limiting_component;
         let mut remaining = distance;
         let mut previous = first.target;
         for motion in self.jogs.iter().skip(1) {
@@ -323,7 +329,7 @@ impl Machine {
             0.0
         } else {
             (first.feed * if first.use_override { self.feed } else { 1.0 } / 60.0)
-                .min(50.0 / dx.abs().max(dy.abs()).max(1e-9))
+                .min(50.0 / limiting_component)
                 .min((2.0 * acceleration * remaining).sqrt())
         };
         let next = if desired > self.jog_velocity {
@@ -367,6 +373,15 @@ impl Machine {
         if command == "$I" {
             return "[VER:4.1:FluidNC v4.1.1 (simulator)]\nok\n".into();
         }
+        if command == "$#" {
+            let scale = if self.inches { 25.4 } else { 1.0 };
+            return format!(
+                "[G54:{:.4},{:.4},{:.4}]\nok\n",
+                self.wco.x / scale,
+                self.wco.y / scale,
+                self.wco.z / scale
+            );
+        }
         if command == "$G" {
             return self.modal_report() + "ok\n";
         }
@@ -382,9 +397,20 @@ impl Machine {
         if command.starts_with("$axes/") {
             return format!("$/{}=3000\nok\n", command.trim_start_matches('$'));
         }
-        if command == "$LocalFS/Run=plasma.nc" {
+        if let Some(name) = command.strip_prefix("$LocalFS/Run=") {
+            let file = if name == "plasma.nc" {
+                self.file.as_str()
+            } else if let Some(file) = self
+                .files
+                .get(name)
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            {
+                file
+            } else {
+                return "error:20\n".into();
+            };
             match gcode::parse(
-                &self.file,
+                file,
                 ParseOptions {
                     start: self.position,
                     wco: self.wco,
@@ -393,6 +419,7 @@ impl Machine {
             ) {
                 Ok(p) => {
                     self.program = Some(p);
+                    self.running_file = name.into();
                     self.block = 0;
                     self.block_seconds = 0.0;
                     self.complete = false;
@@ -402,6 +429,50 @@ impl Machine {
                 }
                 Err(_) => return "error:20\n".into(),
             }
+        }
+        if command == "G21G90G94G54M5" {
+            self.torch = false;
+        }
+        if command.starts_with("G21G90G94G53G0Z") || command.starts_with("G21G90G94G53G1X") {
+            if self.state() != "Idle" {
+                return "error:8\n".into();
+            }
+            let start = self.position;
+            let target = Point {
+                x: word(command, 'X').map_or(start.x, |x| x - self.wco.x),
+                y: word(command, 'Y').map_or(start.y, |y| y - self.wco.y),
+                z: word(command, 'Z').map_or(start.z, |z| z - self.wco.z),
+            };
+            if target.z > start.z {
+                self.probe_active = false;
+            }
+            self.stream.push_back(StreamMove {
+                start,
+                target,
+                feed: word(command, 'F').unwrap_or(1000.0),
+                fraction: 0.0,
+            });
+            self.update_modals(command);
+            return "ok\n".into();
+        }
+        if command.starts_with("G21G90G94G38.2Z") {
+            if self.state() != "Idle" || self.torch || self.probe_active {
+                return "error:8\n".into();
+            }
+            let surface =
+                0.6 * (self.position.x / 60.0).sin() + 0.4 * (self.position.y / 50.0).sin();
+            let target = word(command, 'Z').unwrap();
+            let hit = target <= surface && surface <= self.position.z;
+            self.position.z = if hit { surface } else { target };
+            self.probe_active = hit;
+            let scale = if self.inches { 25.4 } else { 1.0 };
+            return format!(
+                "[PRB:{:.4},{:.4},{:.4}:{}]\nok\n",
+                (self.position.x + self.wco.x) / scale,
+                (self.position.y + self.wco.y) / scale,
+                (self.position.z + self.wco.z) / scale,
+                u8::from(hit)
+            );
         }
         // FluidNC validates an explicit motion word even without axis words.
         // In particular, a bare G2/G3 cannot be used to restore an arc mode.
@@ -488,7 +559,7 @@ impl Machine {
             let target = Point {
                 x: coordinate('X', start.x),
                 y: coordinate('Y', start.y),
-                z: start.z,
+                z: coordinate('Z', start.z),
             };
             if start.distance(target) > 1e-9 {
                 self.jogs.push_back(JogMove {
@@ -760,6 +831,7 @@ fn telnet_client(mut stream: TcpStream, state: Arc<Mutex<Machine>>) -> Result<()
                     m.pause_feedback = None;
                     m.torch = false;
                     m.override_stopped = false;
+                    m.probe_active = false;
                     m.jogs.clear();
                     m.jog_velocity = 0.0;
                     m.jog_cancelling = false;
@@ -846,7 +918,7 @@ fn http_client(mut stream: TcpStream, state: Arc<Mutex<Machine>>) -> Result<()> 
     let path = parts.next().unwrap_or("");
     let mut m = state.lock().unwrap();
     let (code, content, body) = if path == "/sim/status" {
-        (200,"application/json",serde_json::to_vec(&json!({"state":m.state(),"x":m.position.x,"y":m.position.y,"mpos_x":m.position.x+m.wco.x,"mpos_y":m.position.y+m.wco.y,"torch":m.torch,"feed_override":m.feed,"velocity":m.velocity(),"jog_cancel_count":m.jog_cancel_count,"jog_queued":m.jogs.len(),"jog_cancelling":m.jog_cancelling,"alarm":m.alarm,"commands":m.commands,"file":m.file})).unwrap())
+        (200,"application/json",serde_json::to_vec(&json!({"state":m.state(),"x":m.position.x,"y":m.position.y,"z":m.position.z,"mpos_z":m.position.z+m.wco.z,"mpos_x":m.position.x+m.wco.x,"mpos_y":m.position.y+m.wco.y,"torch":m.torch,"feed_override":m.feed,"velocity":m.velocity(),"jog_cancel_count":m.jog_cancel_count,"jog_queued":m.jogs.len(),"jog_cancelling":m.jog_cancelling,"alarm":m.alarm,"commands":m.commands,"file":m.file})).unwrap())
     } else if path == "/sim/disconnect" && method == "POST" {
         m.disconnect_generation += 1;
         (200, "application/json", b"{}".to_vec())
@@ -972,8 +1044,8 @@ mod tests {
             let controller = Controller::start(sim.address.clone(), sim.http.clone(), None);
             wait(&controller, |s| s.initialized && s.can_jog());
             controller.send(Action::JogInput {
-                directions: [1, 0],
-                presses: [1, 0],
+                directions: [1, 0, 0],
+                presses: [1, 0, 0],
                 speed,
                 step: 100.0,
                 boosted: false,
@@ -981,8 +1053,8 @@ mod tests {
             let holding = Instant::now();
             while holding.elapsed() < Duration::from_millis(450) {
                 controller.send(Action::JogInput {
-                    directions: [1, 0],
-                    presses: [0, 0],
+                    directions: [1, 0, 0],
+                    presses: [0, 0, 0],
                     speed,
                     step: 100.0,
                     boosted: false,
@@ -995,8 +1067,8 @@ mod tests {
             };
             let released = Instant::now();
             controller.send(Action::JogInput {
-                directions: [0, 0],
-                presses: [0, 0],
+                directions: [0, 0, 0],
+                presses: [0, 0, 0],
                 speed,
                 step: 100.0,
                 boosted: false,
@@ -1844,8 +1916,8 @@ mod tests {
             (s.status.feed_override - 1.33).abs() < 0.001
         });
         controller.send(Action::JogInput {
-            directions: [0, 0],
-            presses: [1, 0],
+            directions: [0, 0, 0],
+            presses: [1, 0, 0],
             speed: 600.0,
             boosted: false,
             step: 40.0,
@@ -1895,8 +1967,8 @@ mod tests {
                 (s.status.feed_override - 1.11).abs() < 0.001
             });
             controller.send(Action::JogInput {
-                directions: [0, 0],
-                presses: [1, 0],
+                directions: [0, 0, 0],
+                presses: [1, 0, 0],
                 speed: 600.0,
                 boosted: false,
                 step: 100.0,

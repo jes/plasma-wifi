@@ -1,6 +1,7 @@
 use crate::{
     controller::{Action, Controller, Snapshot},
     gcode::{Point, Program},
+    probe,
 };
 use egui::{Color32, Pos2, RichText, Stroke, Vec2};
 use serde::{Deserialize, Serialize};
@@ -357,6 +358,8 @@ pub struct Settings {
     pub text_size: f32,
     pub last_dir: PathBuf,
     pub last_transfer_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub probe: probe::Settings,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -370,6 +373,7 @@ impl Default for Settings {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(".")),
             last_transfer_dir: None,
+            probe: probe::Settings::default(),
         }
     }
 }
@@ -416,8 +420,8 @@ pub struct App {
     wifi_height: f32,
     preview_menu_point: Option<Point>,
     preview_menu_open: bool,
-    dro: [String; 2],
-    dro_edit: [bool; 2],
+    dro: [String; 3],
+    dro_edit: [bool; 3],
     focus_control: Option<char>,
     show_original: bool,
     auto_scroll: bool,
@@ -429,6 +433,8 @@ pub struct App {
     remote_filename: String,
     native_window: u32,
     settings_open: bool,
+    probe_settings_input: [String; 6],
+    probe_settings_error: Option<String>,
     log_open: bool,
     console_open: bool,
     console_focus: bool,
@@ -462,6 +468,17 @@ impl App {
             (!demo).then(crate::coordinates::Coordinates::path),
         );
         let wifi_monitor = crate::wifi::Monitor::start(settings.address.clone(), demo);
+        let probe = settings.probe;
+        let probe_settings_input = [
+            probe.trip_offset,
+            probe.travel_z,
+            probe.lower_z,
+            probe.feed,
+            probe.travel_feed,
+            probe.max_change,
+        ]
+        .map(|v| v.map_or_else(String::new, |n| n.to_string()));
+        controller.send(Action::ProbeSettings(probe));
         Self {
             controller,
             snapshot: Snapshot::default(),
@@ -476,8 +493,8 @@ impl App {
             preview_menu_point: None,
             preview_menu_open: false,
             settings,
-            dro: ["0.000".into(), "0.000".into()],
-            dro_edit: [false; 2],
+            dro: std::array::from_fn(|_| "0.000".into()),
+            dro_edit: [false; 3],
             focus_control: None,
             show_original: true,
             auto_scroll: true,
@@ -489,6 +506,8 @@ impl App {
             remote_filename: "config.yaml".into(),
             native_window: 0,
             settings_open: false,
+            probe_settings_input,
+            probe_settings_error: None,
             log_open: false,
             console_open: false,
             console_focus: false,
@@ -712,7 +731,10 @@ impl App {
                     self.console_open = true;
                     self.console_focus = true;
                 }
-                'X' | 'Y' if self.can_set_coordinates() => {
+                'X' | 'Y' | 'Z'
+                    if self.can_set_coordinates()
+                        && (shortcut != 'Z' || self.snapshot.status.position_has_z) =>
+                {
                     self.console_open = false;
                     self.focus_control = Some(shortcut);
                 }
@@ -732,6 +754,7 @@ impl App {
                     if self.resume_ready() {
                         self.controller.send(Action::Resume);
                     } else if self.snapshot.job
+                        && !self.snapshot.probing
                         && self.snapshot.connected
                         && !self.snapshot.status.state.starts_with("Hold")
                     {
@@ -1106,11 +1129,21 @@ impl App {
         let columns = ui.max_rect().x_range().expand(8.0);
         ui.add_space(8.0);
         ui.label(RichText::new("WORK POSITION  /  mm").strong());
-        let can_set = self.can_set_coordinates();
+        let coordinates_editable = self.can_set_coordinates();
         let position = self.snapshot.status.wpos;
-        for (i, axis, value) in [(0, 'X', position.x), (1, 'Y', position.y)] {
+        for (i, axis, value) in [
+            (0, 'X', position.x),
+            (1, 'Y', position.y),
+            (2, 'Z', position.z),
+        ] {
+            let available = axis != 'Z' || self.snapshot.status.position_has_z;
+            let can_set = available && coordinates_editable;
             if !self.dro_edit[i] {
-                self.dro[i] = format!("{value:.3}");
+                self.dro[i] = if available {
+                    format!("{value:.3}")
+                } else {
+                    "—".into()
+                };
             }
             ui.horizontal(|ui| {
                 if ui
@@ -1215,6 +1248,41 @@ impl App {
         };
         ui.add(egui::Label::new(RichText::new(modes).monospace()).wrap());
         panel_divider(ui, columns, 12.0);
+        if self
+            .snapshot
+            .program
+            .as_deref()
+            .is_some_and(probe::requested)
+            || self.snapshot.probing
+        {
+            let editable = !self.snapshot.job && !self.snapshot.transferring;
+            let mut enabled = self.snapshot.probe_enabled;
+            if ui
+                .add_enabled(
+                    editable,
+                    egui::Checkbox::new(&mut enabled, "Probe contours on Run"),
+                )
+                .changed()
+            {
+                self.controller.send(Action::ProbeEnabled(enabled));
+            }
+            if enabled && editable {
+                if self.settings.probe.limits().is_err() {
+                    if ui.link("Configure contour probing in Settings").clicked() {
+                        self.settings_open = true;
+                    }
+                } else {
+                    let mut reference = self.snapshot.probe_reference;
+                    if ui.add_enabled(self.snapshot.connected && self.snapshot.initialized && self.snapshot.status.idle(),
+                        egui::Checkbox::new(&mut reference, "Machine Z reference established")).on_hover_text(
+                            "Confirm after referencing Z. Reconnects and controller resets clear this confirmation."
+                        ).changed()
+                    {
+                        self.controller.send(Action::ProbeReference(reference));
+                    }
+                }
+            }
+        }
         ui.horizontal(|ui| {
             let resume_ready = self.resume_ready();
             if transport_button(
@@ -1240,7 +1308,10 @@ impl App {
             let paused = self.snapshot.status.state.starts_with("Hold");
             if transport_button(
                 ui,
-                self.snapshot.job && self.snapshot.connected && (!paused || resume_ready),
+                self.snapshot.job
+                    && !self.snapshot.probing
+                    && self.snapshot.connected
+                    && (!paused || resume_ready),
                 if paused { "Resume" } else { "Pause" },
                 "P",
                 if paused {
@@ -1539,15 +1610,16 @@ impl App {
             || ctx.input(|i| i.key_down(egui::Key::Escape) || i.key_pressed(egui::Key::Escape))
             || !self.snapshot.can_jog()
             || self.snapshot.status.torch;
+        let z_available = self.snapshot.can_jog_z();
         let (directions, presses, boosted) = if interrupted {
-            ([0, 0], [0, 0], false)
+            ([0; 3], [0; 3], false)
         } else if let Some((x, y, boosted)) = pointer {
-            let raw = [x as i8, y as i8];
+            let raw = [x as i8, y as i8, 0];
             let down = ctx.input(|i| i.pointer.primary_down());
             let pressed = ctx.input(|i| i.pointer.primary_pressed()) || !self.was_jogging && !down;
             (
-                if down { raw } else { [0, 0] },
-                if pressed { raw.map(i32::from) } else { [0, 0] },
+                if down { raw } else { [0; 3] },
+                if pressed { raw.map(i32::from) } else { [0; 3] },
                 boosted,
             )
         } else if !ctx.egui_wants_keyboard_input() {
@@ -1559,11 +1631,17 @@ impl App {
                             - i8::from(i.key_down(egui::Key::ArrowLeft)),
                         i8::from(i.key_down(egui::Key::ArrowUp))
                             - i8::from(i.key_down(egui::Key::ArrowDown)),
+                        if z_available {
+                            i8::from(i.key_down(egui::Key::PageUp))
+                                - i8::from(i.key_down(egui::Key::PageDown))
+                        } else {
+                            0
+                        },
                     ]
                 } else {
-                    [0, 0]
+                    [0; 3]
                 };
-                let mut presses = [0, 0];
+                let mut presses = [0; 3];
                 let mut boosted = i.modifiers.shift;
                 for event in &i.events {
                     if let egui::Event::Key {
@@ -1583,6 +1661,8 @@ impl App {
                                 | egui::Key::ArrowLeft
                                 | egui::Key::ArrowUp
                                 | egui::Key::ArrowDown
+                                | egui::Key::PageUp
+                                | egui::Key::PageDown
                         ) {
                             boosted = modifiers.shift;
                         }
@@ -1591,6 +1671,8 @@ impl App {
                             egui::Key::ArrowLeft => presses[0] -= 1,
                             egui::Key::ArrowUp => presses[1] += 1,
                             egui::Key::ArrowDown => presses[1] -= 1,
+                            egui::Key::PageUp if z_available => presses[2] += 1,
+                            egui::Key::PageDown if z_available => presses[2] -= 1,
                             _ => {}
                         }
                     }
@@ -1598,14 +1680,14 @@ impl App {
                 (directions, presses, boosted)
             })
         } else {
-            ([0, 0], [0, 0], false)
+            ([0; 3], [0; 3], false)
         };
         if interrupted || ctx.egui_wants_keyboard_input() && pointer.is_none() {
             if self.was_jogging {
                 self.controller.send(Action::CancelJog);
             }
             self.was_jogging = false;
-        } else if (directions != [0, 0] || presses != [0, 0] || self.was_jogging)
+        } else if (directions != [0; 3] || presses != [0; 3] || self.was_jogging)
             && self.snapshot.can_jog()
             && !self.snapshot.status.torch
         {
@@ -1616,10 +1698,11 @@ impl App {
                 boosted,
                 step: self.settings.jog_increment,
             });
-            self.was_jogging = directions != [0, 0];
+            self.was_jogging = directions != [0; 3];
         }
         // A released increment may still be completing when focus is lost.
-        if interrupted && !self.jog_interrupted && !self.snapshot.tracing {
+        if interrupted && !self.jog_interrupted && !self.snapshot.tracing && !self.snapshot.probing
+        {
             self.controller.send(Action::CancelJog);
         }
         self.jog_interrupted = interrupted;
@@ -1747,7 +1830,7 @@ impl App {
             }
         });
         self.preview_menu_open = response.context_menu_opened();
-        response.on_hover_text(
+        response.clone().on_hover_text(
             "Right-click: jog or set work coordinates · Ctrl-click: jog · drag: pan · wheel: zoom",
         );
         let painter = painter.with_clip_rect(rect);
@@ -1819,6 +1902,25 @@ impl App {
                     [project(points[0]), project(points[1])],
                     Stroke::new(if active { 2.8_f32 } else { base_stroke.width }, color),
                 );
+            }
+        }
+        if !self.snapshot.probe_points.is_empty() {
+            let mut nearest = None;
+            let pointer = response.hover_pos();
+            for (point, surface) in self.snapshot.probe_points.iter() {
+                let at = project(*point);
+                painter.circle_filled(at, 3.5, ORANGE);
+                if let Some(pointer) = pointer {
+                    let distance = pointer.distance(at);
+                    if distance < 10.0 && nearest.is_none_or(|(best, _)| distance < best) {
+                        nearest = Some((distance, *surface));
+                    }
+                }
+            }
+            if let Some((_, surface)) = nearest {
+                response
+                    .clone()
+                    .on_hover_text(format!("Plate Z {surface:.3} mm"));
             }
         }
         if self.show_hull && self.hull_points.len() >= 2 {
@@ -2007,6 +2109,75 @@ impl App {
         }
     }
 
+    fn probe_settings_panel(&mut self, ui: &mut egui::Ui) {
+        ui.collapsing("Contour probing", |ui| {
+            egui::Grid::new("probe_settings")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    for (label, input) in [
+                        "Probe trip offset (mm)",
+                        "Travel machine Z (mm)",
+                        "Lower machine Z limit (mm)",
+                        "Downward probe feed (mm/min)",
+                        "XY travel feed (mm/min)",
+                        "Maximum adjacent height change (mm)",
+                    ]
+                    .into_iter()
+                    .zip(&mut self.probe_settings_input)
+                    {
+                        ui.label(label);
+                        ui.add(egui::TextEdit::singleline(input).desired_width(90.0));
+                        ui.end_row();
+                    }
+                });
+            ui.small(
+                "Set up the probe input in FluidNC. Use machine Z values referenced on this table.",
+            );
+            if ui
+                .add_enabled(
+                    !self.snapshot.job && !self.snapshot.transferring,
+                    egui::Button::new("Save contour probing settings"),
+                )
+                .clicked()
+            {
+                let [
+                    trip_offset,
+                    travel_z,
+                    lower_z,
+                    feed,
+                    travel_feed,
+                    max_change,
+                ] = self
+                    .probe_settings_input
+                    .each_ref()
+                    .map(|input| input.trim().parse().ok());
+                let settings = probe::Settings {
+                    trip_offset,
+                    travel_z,
+                    lower_z,
+                    feed,
+                    travel_feed,
+                    max_change,
+                };
+                match settings.limits() {
+                    Ok(_) => {
+                        self.probe_settings_error = None;
+                        self.settings.probe = settings;
+                        self.controller.send(Action::ProbeSettings(settings));
+                        self.controller.send(Action::ProbeReference(false));
+                        if !self.demo {
+                            self.settings.save();
+                        }
+                    }
+                    Err(error) => self.probe_settings_error = Some(error.to_string()),
+                }
+            }
+            if let Some(error) = &self.probe_settings_error {
+                ui.colored_label(RED, error);
+            }
+        });
+    }
+
     fn dialogs(&mut self, root: &mut egui::Ui) {
         let ctx = root.ctx().clone();
         if self.wifi_details {
@@ -2057,6 +2228,8 @@ impl App {
                         apply = true;
                     }
                     ui.separator();
+                    self.probe_settings_panel(ui);
+                    ui.separator();
                     ui.collapsing("Controls and shortcuts", |ui| {
                         egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                             egui::Grid::new("controls_reference")
@@ -2069,9 +2242,9 @@ impl App {
                                         ("Run / resume", "R"),
                                         ("Pause / resume", "P"),
                                         ("Stop", "S"),
-                                        ("Edit work position", "X / Y · Enter applies · /2 halves"),
+                                        ("Edit work position", "X / Y / Z · Enter applies · /2 halves"),
                                         ("Jog speed / increment", "F / I · Enter applies"),
-                                        ("Jog", "Arrow keys or direction buttons · tap steps, hold travels"),
+                                        ("Jog", "Arrows or direction buttons for X/Y · Page Up/Down for Z"),
                                         ("Stop held jogging", "Release the held direction"),
                                         ("Jog / trace boost", "Hold Shift for ×4 speed"),
                                         ("Cancel jogging", "Escape"),
@@ -2329,6 +2502,7 @@ fn take_shortcut(events: &mut Vec<egui::Event>) -> Option<char> {
                 egui::Key::M => Some((index, 'M')),
                 egui::Key::X => Some((index, 'X')),
                 egui::Key::Y => Some((index, 'Y')),
+                egui::Key::Z => Some((index, 'Z')),
                 egui::Key::F => Some((index, 'F')),
                 egui::Key::I => Some((index, 'I')),
                 egui::Key::O => Some((index, 'O')),

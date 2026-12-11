@@ -127,7 +127,7 @@ impl Axis {
 }
 
 pub struct ManualJog {
-    pub axes: [Axis; 2],
+    pub axes: [Axis; 3],
     pub speed: f64,
     pub nominal_feed: f64,
     pub use_override: bool,
@@ -142,7 +142,7 @@ pub struct ManualJog {
 impl ManualJog {
     pub fn new(position: Point, speed: f64, now: Instant) -> Self {
         Self {
-            axes: [Axis::new(position.x, now), Axis::new(position.y, now)],
+            axes: [position.x, position.y, position.z].map(|coordinate| Axis::new(coordinate, now)),
             speed,
             nominal_feed: speed,
             use_override: false,
@@ -155,8 +155,8 @@ impl ManualJog {
             sent_at: None,
         }
     }
-    pub fn directions(&self) -> [i8; 2] {
-        [self.axes[0].direction, self.axes[1].direction]
+    pub fn directions(&self) -> [i8; 3] {
+        self.axes.each_ref().map(|axis| axis.direction)
     }
     pub fn set_speed(&mut self, base: f64, boosted: bool) {
         self.boosted = boosted;
@@ -168,23 +168,24 @@ impl ManualJog {
         };
     }
     pub fn released(&self) -> bool {
-        self.directions() == [0, 0]
+        self.directions() == [0; 3]
     }
     pub fn observe(&mut self, position: Point, now: Instant) {
         self.axes[0].observe(position.x, now);
         self.axes[1].observe(position.y, now);
+        self.axes[2].observe(position.z, now);
         self.sync_target();
     }
     pub fn input(
         &mut self,
-        directions: [i8; 2],
-        presses: [i32; 2],
+        directions: [i8; 3],
+        presses: [i32; 3],
         step: f64,
         now: Instant,
     ) -> bool {
         let mut cancel =
             directions != self.directions() && self.axes.iter().any(|axis| axis.held(now));
-        for i in 0..2 {
+        for i in 0..self.axes.len() {
             // Sample whether the incremental destination has been reached
             // before changing held flags or accumulating another press.
             cancel |= self.axes[i].input(directions[i], now);
@@ -192,10 +193,10 @@ impl ManualJog {
         }
         self.heartbeat = now;
         self.sync_target();
-        cancel || presses != [0, 0] && self.sent
+        cancel || presses != [0; 3] && self.sent
     }
-    pub fn go_to(&mut self, target: Point) {
-        for (axis, value) in self.axes.iter_mut().zip([target.x, target.y]) {
+    pub fn go_to_xy(&mut self, x: f64, y: f64) {
+        for (axis, value) in self.axes.iter_mut().zip([x, y]) {
             axis.incremental = value;
             axis.target = value;
             axis.met = false;
@@ -207,6 +208,7 @@ impl ManualJog {
     pub fn rebase(&mut self, current: Point, now: Instant) {
         self.axes[0].rebase(current.x, now);
         self.axes[1].rebase(current.y, now);
+        self.axes[2].rebase(current.z, now);
         self.cursor = current;
         self.sent = true;
         self.sent_at = None;
@@ -214,34 +216,27 @@ impl ManualJog {
         self.sync_target();
     }
     pub fn held_direction(&self, now: Instant) -> Point {
-        Point {
-            x: if self.axes[0].held(now) {
-                f64::from(self.axes[0].direction)
+        let [x, y, z] = self.axes.each_ref().map(|axis| {
+            if axis.held(now) {
+                f64::from(axis.direction)
             } else {
                 0.0
-            },
-            y: if self.axes[1].held(now) {
-                f64::from(self.axes[1].direction)
-            } else {
-                0.0
-            },
-            z: 0.0,
-        }
+            }
+        });
+        Point { x, y, z }
     }
     pub fn extend(&mut self, current: Point, distance: f64, now: Instant) {
-        let held = self.held_direction(now);
         let direction = self.motion_direction(now);
-        let length = direction.x.hypot(direction.y);
-        if held.x == 0.0 && held.y == 0.0 || length < 1e-9 {
+        let length = direction.distance(Point::default());
+        if self.held_direction(now) == Point::default() || length < 1e-9 {
             return;
         }
         let distance = (distance - self.cursor.distance(current)).max(0.0);
-        for (axis, position, component) in self
+        for ((axis, position), component) in self
             .axes
             .iter_mut()
-            .zip([self.cursor.x, self.cursor.y])
-            .zip([direction.x, direction.y])
-            .map(|((a, p), c)| (a, p, c))
+            .zip([self.cursor.x, self.cursor.y, self.cursor.z])
+            .zip([direction.x, direction.y, direction.z])
         {
             if axis.held(now) {
                 axis.target = position + distance * component / length;
@@ -254,44 +249,41 @@ impl ManualJog {
         let mut direction = Point {
             x: self.target.x - self.cursor.x,
             y: self.target.y - self.cursor.y,
-            z: 0.0,
+            z: self.target.z - self.cursor.z,
         };
-        if held.x != 0.0 || held.y != 0.0 {
-            // A fresh increment joining a hold travels at the same axis rate,
-            // even before that key's own hold delay expires. Its finite
-            // destination still limits travel until it becomes a hold.
-            direction.x = if held.x != 0.0 {
-                held.x
-            } else if direction.x.abs() > 1e-9 {
-                direction.x.signum()
-            } else {
-                0.0
+        if held != Point::default() {
+            // A new tap joins held motion at the same axis rate, up to its increment.
+            let component = |held: f64, delta: f64| {
+                if held != 0.0 {
+                    held
+                } else if delta.abs() > 1e-9 {
+                    delta.signum()
+                } else {
+                    0.0
+                }
             };
-            direction.y = if held.y != 0.0 {
-                held.y
-            } else if direction.y.abs() > 1e-9 {
-                direction.y.signum()
-            } else {
-                0.0
-            };
+            direction.x = component(held.x, direction.x);
+            direction.y = component(held.y, direction.y);
+            direction.z = component(held.z, direction.z);
         }
         direction
     }
     pub fn next_point(&self, distance: f64, now: Instant) -> Option<Point> {
         let direction = self.motion_direction(now);
-        let length = direction.x.hypot(direction.y);
+        let length = direction.distance(Point::default());
         if length < 1e-9 {
             return None;
         }
-        let held = self.held_direction(now);
         let mut fraction = distance / length;
-        if held.x == 0.0 && held.y == 0.0 {
+        if self.held_direction(now) == Point::default() {
             fraction = fraction.min(1.0);
         } else {
-            for (axis, component, cursor) in [
-                (&self.axes[0], direction.x, self.cursor.x),
-                (&self.axes[1], direction.y, self.cursor.y),
-            ] {
+            for ((axis, component), cursor) in self
+                .axes
+                .iter()
+                .zip([direction.x, direction.y, direction.z])
+                .zip([self.cursor.x, self.cursor.y, self.cursor.z])
+            {
                 if !axis.held(now) && component != 0.0 {
                     fraction = fraction.min((axis.target - cursor) / component);
                 }
@@ -300,14 +292,14 @@ impl ManualJog {
         Some(Point {
             x: self.cursor.x + direction.x * fraction,
             y: self.cursor.y + direction.y * fraction,
-            z: self.cursor.z,
+            z: self.cursor.z + direction.z * fraction,
         })
     }
     fn sync_target(&mut self) {
         self.target = Point {
             x: self.axes[0].target,
             y: self.axes[1].target,
-            z: self.cursor.z,
+            z: self.axes[2].target,
         };
     }
 }
@@ -322,9 +314,9 @@ mod tests {
     fn taps_accumulate_without_position_feedback_and_diagonals_step_each_axis() {
         let now = Instant::now();
         let mut jog = ManualJog::new(p(10.0, 20.0), 600.0, now);
-        jog.input([0, 0], [2, 1], 1.0, now);
+        jog.input([0, 0, 0], [2, 1, 0], 1.0, now);
         assert_eq!(jog.target, p(12.0, 21.0));
-        jog.input([0, 0], [-1, 0], 1.0, now);
+        jog.input([0, 0, 0], [-1, 0, 0], 1.0, now);
         assert_eq!(jog.target, p(11.0, 21.0));
     }
     #[test]
@@ -333,11 +325,11 @@ mod tests {
             let now = Instant::now();
             let later = now + HOLD_DELAY;
             let mut jog = ManualJog::new(p(0.0, 0.0), 600.0, now);
-            jog.input([x, 0], [i32::from(x), 0], 100.0, now);
+            jog.input([x, 0, 0], [i32::from(x), 0, 0], 100.0, now);
             jog.sent = true;
             jog.cursor = p(5.0 * f64::from(x), 0.0);
             jog.extend(p(2.0 * f64::from(x), 0.0), 10.0, later);
-            assert!(jog.input([x, y], [0, i32::from(y)], 1.0, later));
+            assert!(jog.input([x, y, 0], [0, i32::from(y), 0], 1.0, later));
             let stopped = p(3.0 * f64::from(x), 0.0);
             jog.rebase(stopped, later);
 
@@ -366,11 +358,11 @@ mod tests {
         let now = Instant::now();
         let later = now + HOLD_DELAY;
         let mut jog = ManualJog::new(p(0.0, 0.0), 600.0, now);
-        jog.input([1, 0], [1, 0], 100.0, now);
+        jog.input([1, 0, 0], [1, 0, 0], 100.0, now);
         jog.sent = true;
-        jog.input([1, 1], [0, 1], 1.0, later);
+        jog.input([1, 1, 0], [0, 1, 0], 1.0, later);
         jog.rebase(p(2.0, 0.0), later);
-        assert!(jog.input([1, 0], [0, 0], 1.0, later + Duration::from_millis(40)));
+        assert!(jog.input([1, 0, 0], [0, 0, 0], 1.0, later + Duration::from_millis(40)));
         jog.rebase(p(2.2, 0.2), later + Duration::from_millis(50));
         assert_eq!(jog.target.y, 1.0);
         let next = jog
@@ -384,15 +376,15 @@ mod tests {
         let now = Instant::now();
         let later = now + HOLD_DELAY;
         let mut jog = ManualJog::new(p(0.0, 0.0), 600.0, now);
-        jog.input([1, 1], [1, 1], 1.0, now);
+        jog.input([1, 1, 0], [1, 1, 0], 1.0, now);
         jog.observe(p(2.0, 0.5), later);
         jog.extend(p(2.0, 0.5), 5.0, later);
-        assert!(jog.input([0, 1], [0, 0], 1.0, later));
+        assert!(jog.input([0, 1, 0], [0, 0, 0], 1.0, later));
         jog.rebase(p(2.4, 0.8), later);
         assert_eq!(jog.target.x, 2.4);
         jog.extend(p(2.4, 0.8), 5.0, later);
         assert!(jog.target.y > 1.0);
-        jog.input([0, 0], [0, 0], 1.0, later);
+        jog.input([0, 0, 0], [0, 0, 0], 1.0, later);
         jog.rebase(p(2.4, 0.9), later);
         assert_eq!(jog.target, p(2.4, 0.9));
     }
@@ -400,9 +392,9 @@ mod tests {
     fn held_release_discards_an_unfinished_large_initial_step() {
         let now = Instant::now();
         let mut jog = ManualJog::new(p(0.0, 0.0), 600.0, now);
-        jog.input([1, 0], [1, 0], 100.0, now);
+        jog.input([1, 0, 0], [1, 0, 0], 100.0, now);
         let later = now + HOLD_DELAY;
-        assert!(jog.input([0, 0], [0, 0], 100.0, later));
+        assert!(jog.input([0, 0, 0], [0, 0, 0], 100.0, later));
         jog.rebase(p(0.7, 0.0), later);
         assert_eq!(jog.target, p(0.7, 0.0));
         assert!(jog.axes[0].met);
@@ -411,10 +403,15 @@ mod tests {
     fn fresh_taps_during_braking_use_the_final_position_and_other_axis_taps_survive() {
         let now = Instant::now();
         let mut jog = ManualJog::new(p(0.0, 0.0), 600.0, now);
-        jog.input([1, 0], [1, 1], 100.0, now);
+        jog.input([1, 0, 0], [1, 1, 0], 100.0, now);
         let later = now + HOLD_DELAY;
-        jog.input([0, 0], [0, 0], 100.0, later);
-        jog.input([0, 0], [-1, 0], 2.0, later + Duration::from_millis(10));
+        jog.input([0, 0, 0], [0, 0, 0], 100.0, later);
+        jog.input(
+            [0, 0, 0],
+            [-1, 0, 0],
+            2.0,
+            later + Duration::from_millis(10),
+        );
         jog.rebase(p(0.7, 0.5), later + Duration::from_millis(20));
         assert_eq!(jog.target, p(-1.3, 100.0));
     }
@@ -423,10 +420,10 @@ mod tests {
     fn elapsed_time_detects_holds_without_os_key_repeat_and_taps_finish() {
         let now = Instant::now();
         let mut jog = ManualJog::new(p(0.0, 0.0), 600.0, now);
-        jog.input([1, 0], [1, 0], 1.0, now);
+        jog.input([1, 0, 0], [1, 0, 0], 1.0, now);
         assert_eq!(jog.held_direction(now).x, 0.0);
         assert_eq!(jog.held_direction(now + HOLD_DELAY).x, 1.0);
-        assert!(!jog.input([0, 0], [0, 0], 1.0, now + Duration::from_millis(50)));
+        assert!(!jog.input([0, 0, 0], [0, 0, 0], 1.0, now + Duration::from_millis(50)));
         jog.rebase(p(0.25, 0.0), now + Duration::from_millis(50));
         assert_eq!(jog.target.x, 1.0);
     }
@@ -435,12 +432,12 @@ mod tests {
         let now = Instant::now();
         let later = now + HOLD_DELAY;
         let mut jog = ManualJog::new(p(0.0, 0.0), 600.0, now);
-        jog.input([1, 0], [1, 0], 1.0, now);
+        jog.input([1, 0, 0], [1, 0, 0], 1.0, now);
         jog.observe(p(3.0, 0.0), later);
         jog.extend(p(3.0, 0.0), 5.0, later);
-        jog.input([0, 0], [0, 0], 1.0, later);
+        jog.input([0, 0, 0], [0, 0, 0], 1.0, later);
         jog.rebase(p(3.5, 0.0), later);
-        jog.input([0, 0], [1, 0], 1.0, later + Duration::from_millis(20));
+        jog.input([0, 0, 0], [1, 0, 0], 1.0, later + Duration::from_millis(20));
         assert_eq!(jog.target.x, 4.5);
     }
 
@@ -448,19 +445,19 @@ mod tests {
     fn crossing_increment_and_stationary_grace_reset_do_not_pull_back() {
         let now = Instant::now();
         let mut jog = ManualJog::new(p(0.0, 0.0), 600.0, now);
-        jog.input([1, 0], [1, 0], 1.0, now);
+        jog.input([1, 0, 0], [1, 0, 0], 1.0, now);
         let later = now + HOLD_DELAY;
         jog.observe(p(3.0, 0.0), later);
         jog.cursor = p(3.0, 0.0);
         jog.extend(p(3.0, 0.0), 5.0, later);
-        jog.input([1, 0], [1, 0], 1.0, later);
+        jog.input([1, 0, 0], [1, 0, 0], 1.0, later);
         assert!(jog.target.x >= 8.0);
-        jog.input([0, 0], [0, 0], 1.0, later);
+        jog.input([0, 0, 0], [0, 0, 0], 1.0, later);
         jog.rebase(p(3.5, 0.0), later);
         assert_eq!(jog.target.x, 3.5);
         jog.observe(p(3.5, 0.0), later + Duration::from_secs(1));
         assert_eq!(jog.axes[0].incremental, 3.5);
-        jog.input([0, 0], [1, 0], 1.0, later + Duration::from_secs(1));
+        jog.input([0, 0, 0], [1, 0, 0], 1.0, later + Duration::from_secs(1));
         assert_eq!(jog.target.x, 4.5);
     }
 }

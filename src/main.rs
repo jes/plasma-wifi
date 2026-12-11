@@ -6,6 +6,7 @@ mod file_dialog;
 mod gcode;
 mod jog;
 mod jog_override;
+mod probe;
 mod protocol;
 mod simulator;
 mod trace;

@@ -3,6 +3,7 @@ use crate::{
     gcode::{self, ParseOptions, Point, Program, TimeParts},
     jog::ManualJog,
     jog_override::{self, JogOverride, JogRecovery},
+    probe::{self, Cycle, Stage},
     protocol::{self, Link, Status},
     trace::{RestorePhase, SavedTrace, Trace, TraceRecovery, TraceRestore},
 };
@@ -25,6 +26,9 @@ pub enum Action {
         text: String,
     },
     Run,
+    ProbeSettings(probe::Settings),
+    ProbeEnabled(bool),
+    ProbeReference(bool),
     Pause,
     Resume,
     DismissPauseMessage(usize),
@@ -60,8 +64,8 @@ pub enum Action {
         step: f64,
     },
     JogInput {
-        directions: [i8; 2],
-        presses: [i32; 2],
+        directions: [i8; 3],
+        presses: [i32; 3],
         speed: f64,
         boosted: bool,
         step: f64,
@@ -116,6 +120,10 @@ pub struct Snapshot {
     pub jog_override_active: bool,
     pub feed_override_pending: bool,
     pub job: bool,
+    pub probing: bool,
+    pub probe_enabled: bool,
+    pub probe_reference: bool,
+    pub probe_points: Arc<Vec<(Point, f64)>>,
     pub phase: String,
     pub pause_message: Option<usize>,
     pub elapsed: f64,
@@ -128,6 +136,7 @@ pub struct Snapshot {
     pub line_numbers: bool,
     pub version: String,
     pub acceleration: [Option<f64>; 2],
+    pub z_acceleration: Option<f64>,
     pub planner_blocks: Option<usize>,
     pub modal: String,
 }
@@ -159,6 +168,10 @@ impl Default for Snapshot {
             jog_override_active: false,
             feed_override_pending: false,
             job: false,
+            probing: false,
+            probe_enabled: false,
+            probe_reference: false,
+            probe_points: Arc::default(),
             phase: String::new(),
             pause_message: None,
             elapsed: 0.0,
@@ -171,6 +184,7 @@ impl Default for Snapshot {
             line_numbers: false,
             version: String::new(),
             acceleration: [None; 2],
+            z_acceleration: None,
             planner_blocks: None,
             modal: String::new(),
         }
@@ -218,6 +232,10 @@ impl Snapshot {
             && !self.tracing
             && (self.status.idle() || self.status.state == "Jog")
     }
+    pub fn can_jog_z(&self) -> bool {
+        self.can_jog() && self.status.position_has_z && self.z_acceleration.is_some()
+    }
+
     fn jog_lookahead(
         &self,
         direction: Point,
@@ -225,7 +243,7 @@ impl Snapshot {
         previous: f64,
         ack_delay: f64,
     ) -> Option<JogLookahead> {
-        let length = direction.x.hypot(direction.y);
+        let length = direction.distance(Point::default());
         if length < 1e-12 {
             return None;
         }
@@ -234,17 +252,22 @@ impl Snapshot {
         for (component, acceleration_limit, rate) in [
             (
                 direction.x.abs() / length,
-                self.acceleration[0]?,
+                self.acceleration[0],
                 self.options.rapid.x,
             ),
             (
                 direction.y.abs() / length,
-                self.acceleration[1]?,
+                self.acceleration[1],
                 self.options.rapid.y,
+            ),
+            (
+                direction.z.abs() / length,
+                self.z_acceleration,
+                self.options.rapid.z,
             ),
         ] {
             if component > 1e-12 {
-                acceleration = acceleration.min(acceleration_limit / component);
+                acceleration = acceleration.min(acceleration_limit? / component);
                 velocity = velocity.min(rate / 60.0 / component);
             }
         }
@@ -481,6 +504,7 @@ impl Tracker {
 enum Transfer {
     Message(String),
     Done(Result<protocol::FileInfo>),
+    ProbeDone(Result<(protocol::FileInfo, Arc<Program>)>),
     FilesMessage(String),
     FilesDone(Result<FilesResult>),
 }
@@ -525,6 +549,10 @@ struct Worker {
     need_verify: bool,
     failed_transfer: bool,
     pause: PauseState,
+    probe: Option<Cycle>,
+    probe_settings: probe::Settings,
+    compensated: Option<Arc<Program>>,
+    uncompensated: Option<Arc<Program>>,
     pending_program_pause: Option<usize>,
     manual_job_hold: bool,
     tracker: Tracker,
@@ -588,6 +616,10 @@ impl Worker {
             need_verify: false,
             failed_transfer: false,
             pause: PauseState::None,
+            probe: None,
+            probe_settings: probe::Settings::default(),
+            compensated: None,
+            uncompensated: None,
             pending_program_pause: None,
             manual_job_hold: false,
             tracker: Tracker {
@@ -633,6 +665,7 @@ impl Worker {
             let restoring_torch = matches!(self.pause, PauseState::Restoring { .. });
             if self.s.job
                 && self.s.connected
+                && !self.s.probing
                 && (self.s.phase == "Starting"
                     || restoring_torch
                     || (self.s.status.state == "Run"
@@ -656,7 +689,9 @@ impl Worker {
                     Err(mpsc::TryRecvError::Disconnected) => {
                         if shutdown.is_none() {
                             shutdown = Some(Instant::now());
-                            if self.trace.is_some() {
+                            if self.s.probing {
+                                let _ = self.action(Action::Stop);
+                            } else if self.trace.is_some() {
                                 let _ = self.action(Action::CancelTrace);
                             } else {
                                 let _ = self.action(Action::CancelJog);
@@ -691,6 +726,7 @@ impl Worker {
                         self.s.modal.clear();
                         self.s.initialized = false;
                         self.s.acceleration = [None; 2];
+                        self.s.z_acceleration = None;
                         self.s.planner_blocks = None;
                         self.jog_ack_delay = 0.01;
                         self.got_units = false;
@@ -757,6 +793,11 @@ impl Worker {
                 .as_ref()
                 .is_some_and(|(cmd, _)| *cmd == jog_override::PROBE)
                 || self.queue.iter().any(|cmd| *cmd == jog_override::PROBE);
+            if let Err(error) = self.advance_probe() {
+                let _ = self.abort_probe();
+                self.fail(format!("{error:#}"));
+            }
+            self.restore_uncompensated();
             self.advance_transfer();
             self.checkpoint_coordinates();
             self.s.elapsed = self.tracker.elapsed;
@@ -792,6 +833,13 @@ impl Worker {
         self.s.error = Some(message);
     }
     fn disconnected(&mut self, message: String) {
+        self.s.probe_reference = false;
+        if self.s.probing {
+            let _ = self.abort_probe();
+            self.fail(
+                "Contour probing interrupted by connection loss; cutting was not started".into(),
+            );
+        }
         if let Some(lease) = &mut self.jog_override {
             lease.interrupt();
             let _ = self.realtime(&[protocol::JOG_CANCEL]);
@@ -912,6 +960,8 @@ impl Worker {
         if self.pending.as_ref().is_some_and(|(cmd, t)| {
             !(cmd.trace && self.trace.is_some())
                 && !cmd.starts_with("$LocalFS/Run=")
+                && !self.s.probing
+                && self.stopping.is_none()
                 && t.elapsed() > Duration::from_secs(5)
         }) {
             anyhow::bail!("Controller command timed out; it will not be repeated");
@@ -1127,6 +1177,28 @@ impl Worker {
     }
     fn line(&mut self, line: &str) -> Result<()> {
         self.s.console(line);
+        if let Some(cycle) = self.probe.as_mut()
+            && cycle.stage == Stage::Origin
+            && let Some(wait) = cycle.wait.as_mut()
+            && let Some(point) = protocol::reported_g54(line, self.inches)
+        {
+            wait.origin = Some(point);
+            return Ok(());
+        }
+        if let Some(cycle) = self.probe.as_mut()
+            && cycle.stage == Stage::Touch
+            && let Some(wait) = cycle.wait.as_mut()
+            && let Some(result) = protocol::probe_result(line, self.inches)
+        {
+            match result {
+                Ok(point) => wait.trigger = Some(point),
+                Err(error) => {
+                    let _ = self.abort_probe();
+                    self.fail(format!("{error:#}"));
+                }
+            }
+            return Ok(());
+        }
         if self.s.job
             && self.stopping.is_none()
             && let Some(n) = line
@@ -1230,6 +1302,7 @@ impl Worker {
             // identifies a second M0 even if polling never saw Run between holds.
             let marked_pause = !self.manual_job_hold && self.pending_program_pause.is_some();
             if holding
+                && !self.s.probing
                 && matches!(self.pause, PauseState::None)
                 && self.s.job
                 && self.stopping.is_none()
@@ -1240,7 +1313,7 @@ impl Worker {
                     self.s.pause_message = self.pending_program_pause.take();
                 }
             }
-            if self.s.job {
+            if self.s.job && !self.s.probing {
                 if let Some(p) = &self.s.program {
                     let (active, progress) = self.tracker.sample(p, &self.s.status);
                     if active.is_some() {
@@ -1248,13 +1321,14 @@ impl Worker {
                     }
                     self.s.progress = progress;
                 }
-                if self
-                    .s
-                    .status
-                    .file
-                    .as_ref()
-                    .is_some_and(|f| !f.ends_with("/plasma.nc") && f != "plasma.nc")
-                {
+                if self.s.status.file.as_ref().is_some_and(|f| {
+                    let expected = if self.uncompensated.is_some() {
+                        probe::FILE
+                    } else {
+                        "plasma.nc"
+                    };
+                    f.rsplit('/').next() != Some(expected)
+                }) {
                     self.s.timing_uncertain = true;
                     self.fail(
                         "A different controller file is running; local line mapping is unavailable"
@@ -1270,6 +1344,11 @@ impl Worker {
                 || self.init_started
                 || self.got_units)
         {
+            self.s.probe_reference = false;
+            if self.s.probing {
+                self.clear_probe();
+                self.fail("Controller reset during probing; cutting was not started".into());
+            }
             self.s.jog_override_supported = None;
             self.s.feed_override_pending = self.user_feed.is_some();
             self.feed_restore_sent = None;
@@ -1300,6 +1379,7 @@ impl Worker {
             self.s.initialized = false;
             self.init_started = false;
             self.s.acceleration = [None; 2];
+            self.s.z_acceleration = None;
             self.s.planner_blocks = None;
             self.jog_ack_delay = 0.01;
             self.selected_work_system = false;
@@ -1336,6 +1416,7 @@ impl Worker {
         for (axis, key) in [
             "$/axes/x/acceleration_mm_per_sec2=",
             "$/axes/y/acceleration_mm_per_sec2=",
+            "$/axes/z/acceleration_mm_per_sec2=",
         ]
         .into_iter()
         .enumerate()
@@ -1345,7 +1426,11 @@ impl Worker {
                 .and_then(|v| v.parse::<f64>().ok())
                 .filter(|v| v.is_finite() && *v > 0.0)
             {
-                self.s.acceleration[axis] = Some(value);
+                if axis == 2 {
+                    self.s.z_acceleration = Some(value);
+                } else {
+                    self.s.acceleration[axis] = Some(value);
+                }
             }
         }
         if let Some(blocks) = line
@@ -1406,6 +1491,17 @@ impl Worker {
         if (line == "ok" || line.starts_with("error:"))
             && let Some((cmd, sent)) = self.pending.take()
         {
+            if let Some(wait) = self.probe.as_mut().and_then(|cycle| cycle.wait.as_mut()) {
+                if line == "ok" {
+                    wait.ack = Some(Instant::now());
+                    self.realtime(b"?")?;
+                    self.poll = Instant::now();
+                } else {
+                    let _ = self.abort_probe();
+                    self.fail(format!("Probe command {cmd} failed: {line}"));
+                }
+                return Ok(());
+            }
             if cmd == jog_override::PROBE {
                 match line {
                     "ok" => {
@@ -1498,6 +1594,7 @@ impl Worker {
                     "$axes/z/max_rate_mm_per_min",
                     "$axes/x/acceleration_mm_per_sec2",
                     "$axes/y/acceleration_mm_per_sec2",
+                    "$axes/z/acceleration_mm_per_sec2",
                     "$planner_blocks",
                 ] {
                     self.queue.push_back(cmd.into());
@@ -1505,6 +1602,12 @@ impl Worker {
             }
         }
         if line.starts_with("ALARM:") {
+            if self.s.probing {
+                self.clear_probe();
+                self.pending = None;
+                self.fail(format!("Contour probing interrupted: {line}"));
+            }
+            self.s.probe_reference = false;
             if self.pending.as_ref().is_some_and(|(cmd, _)| {
                 cmd.starts_with("$LocalFS/Run=") || cmd.starts_with("$J=") || cmd.trace
             }) {
@@ -1560,6 +1663,7 @@ impl Worker {
             !self.s.transferring,
             "Wait for upload verification before changing coordinates"
         );
+        self.s.probe_points = Arc::default();
         // Assign work coordinates at the current physical position, in mm.
         // Both XY words go into one G10 when selecting a point in the preview.
         self.queue.push_back("G21G54".into());
@@ -1571,8 +1675,383 @@ impl Worker {
         self.preview_dirty = true;
         Ok(())
     }
+    fn start_cut(&mut self, filename: &str) -> Result<()> {
+        self.realtime(&[0x99])?; // A relay must not inherit an old spindle-speed override.
+        self.queue
+            .push_back(format!("$LocalFS/Run={filename}").into());
+        self.s.job = true;
+        self.s.phase = "Starting".into();
+        self.pending_program_pause = None;
+        self.s.pause_message = None;
+        self.manual_job_hold = false;
+        self.s.error = None;
+        self.tracker = Tracker {
+            last_feed: self.s.status.feed_override,
+            last_rapid: self.s.status.rapid_override,
+            ..Default::default()
+        };
+        self.s.active = None;
+        self.s.progress = 0.0;
+        self.s.timing_uncertain = false;
+        self.pause = PauseState::None;
+        Ok(())
+    }
+
+    fn start_probe(&mut self) -> Result<()> {
+        let limits = self.probe_settings.limits()?;
+        ensure!(
+            self.s.probe_reference && self.s.status.position_has_z,
+            "Establish the machine Z reference and confirm it beside Probe contours"
+        );
+        ensure!(
+            self.s.modal.split_whitespace().any(|word| word == "G54"),
+            "Select G54 before contour probing"
+        );
+        ensure!(
+            !self.s.status.probe_active,
+            "Release the probe before starting"
+        );
+        ensure!(
+            limits.feed <= self.s.options.rapid.z,
+            "Probe feed exceeds the Z axis rate"
+        );
+        ensure!(
+            self.s.status.mpos.z >= limits.lower_z - probe::POSITION_EPSILON
+                && self.s.status.mpos.z <= limits.travel_z + probe::POSITION_EPSILON,
+            "Current Z is outside the configured probing Z range"
+        );
+        let plan = probe::Plan::new(self.s.program.as_ref().unwrap())?;
+        self.probe = Some(Cycle {
+            plan,
+            limits,
+            wco: self.s.status.wco,
+            heights: Vec::new(),
+            stage: Stage::Origin,
+            wait: None,
+        });
+        self.s.job = true;
+        self.s.probing = true;
+        self.s.error = None;
+        self.s.phase = "Preparing contour probing".into();
+        self.s.active = None;
+        self.s.progress = 0.0;
+        self.s.probe_points = Arc::default();
+        self.tracker = Tracker {
+            last_feed: 1.0,
+            last_rapid: 1.0,
+            ..Default::default()
+        };
+        Ok(())
+    }
+
+    fn clear_probe(&mut self) {
+        self.probe = None;
+        self.compensated = None;
+        self.s.probing = false;
+        self.s.job = false;
+        self.s.phase = "Contour probing stopped".into();
+    }
+
+    fn abort_probe(&mut self) -> Result<()> {
+        let moving = self
+            .probe
+            .as_ref()
+            .is_some_and(|cycle| cycle.wait.is_some());
+        self.clear_probe();
+        if moving && self.link.is_some() {
+            self.reset_controller()?;
+            self.s.phase = "Contour probing stopped".into();
+        }
+        Ok(())
+    }
+
+    fn stop_probe(&mut self) -> Result<()> {
+        let moving = self.probe.as_ref().is_some_and(|cycle| {
+            matches!(cycle.stage, Stage::Raise | Stage::Travel | Stage::Touch)
+                && cycle.wait.is_some()
+        });
+        self.clear_probe();
+        self.pending = None;
+        if moving {
+            // Reuse the ordinary hold-then-reset sequence for an operator stop.
+            // Keep motion controls blocked until that sequence finishes.
+            self.s.job = true;
+            if let Err(error) = self.action(Action::Stop) {
+                let _ = self.reset_controller();
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_uncompensated(&mut self) {
+        if !self.s.job
+            && let Some(program) = self.uncompensated.take()
+        {
+            self.s.program = Some(program);
+            self.preview_dirty = true;
+        }
+    }
+
+    fn advance_probe(&mut self) -> Result<()> {
+        let Some(cycle) = self.probe.as_mut() else {
+            return Ok(());
+        };
+        let status = &self.s.status;
+        ensure!(
+            self.s.connected && self.s.initialized && self.s.probe_reference,
+            "Z reference or connection lost during probing"
+        );
+        if !status.fresh() {
+            return Ok(());
+        }
+        ensure!(
+            status.position_has_z
+                && status.position_known
+                && status.wco_known
+                && status.wco.distance(cycle.wco) <= probe::POSITION_EPSILON,
+            "The work origin or position changed during probing"
+        );
+        ensure!(
+            !status.torch
+                && status.file.is_none()
+                && matches!(status.state.as_str(), "Idle" | "Run"),
+            "Controller left the probing state ({})",
+            status.state
+        );
+        let position = status.mpos;
+        let limits = cycle.limits;
+        if let Some(wait) = &cycle.wait {
+            ensure!(
+                wait.sent.elapsed() < wait.timeout,
+                "Timed out waiting for the contour probe move"
+            );
+            let Some(ack) = wait.ack else {
+                return Ok(());
+            };
+            if !status.idle() || !status.at.is_some_and(|at| at > ack) {
+                return Ok(());
+            }
+            if cycle.stage == Stage::Touch {
+                let trigger = wait
+                    .trigger
+                    .context("FluidNC did not report a successful probe contact")?;
+                let near_xy = |p: Point| {
+                    (p.x - wait.target.x).hypot(p.y - wait.target.y) <= probe::POSITION_EPSILON
+                };
+                ensure!(
+                    near_xy(trigger)
+                        && near_xy(position)
+                        && trigger.z >= limits.lower_z - probe::POSITION_EPSILON
+                        && trigger.z <= limits.travel_z + probe::POSITION_EPSILON,
+                    "Probe result is outside the commanded move"
+                );
+                let height = trigger.z - cycle.wco.z + limits.trip_offset;
+                cycle
+                    .plan
+                    .check_sample(&cycle.heights, height, limits, cycle.wco)?;
+                let point = cycle.plan.samples[cycle.heights.len()].point;
+                cycle.heights.push(height);
+                Arc::make_mut(&mut self.s.probe_points).push((point, height));
+                self.s.progress = cycle.heights.len() as f64 / cycle.plan.samples.len() as f64;
+                cycle.stage = Stage::Raise;
+            } else {
+                if position.distance(wait.target) > probe::POSITION_EPSILON {
+                    return Ok(());
+                }
+                ensure!(
+                    !status.probe_active,
+                    "Probe failed to release at travel height"
+                );
+                cycle.stage = if cycle.stage == Stage::Origin {
+                    let origin = wait
+                        .origin
+                        .context("FluidNC did not report the G54 offset")?;
+                    ensure!(
+                        origin.distance(cycle.wco) <= probe::POSITION_EPSILON,
+                        "Clear temporary coordinate or tool offsets before probing in G54"
+                    );
+                    Stage::Arm
+                } else if cycle.stage == Stage::Arm {
+                    Stage::Raise
+                } else if cycle.stage == Stage::Travel {
+                    Stage::Touch
+                } else if cycle.heights.len() == cycle.plan.samples.len() {
+                    Stage::Upload
+                } else {
+                    Stage::Travel
+                };
+            }
+            cycle.wait = None;
+        }
+        if !status.idle() || self.pending.is_some() || !self.queue.is_empty() {
+            return Ok(());
+        }
+        match cycle.stage {
+            Stage::Upload => {
+                if self.transfer.is_some() {
+                    return Ok(());
+                }
+                let original = self.s.program.as_ref().unwrap();
+                let generated =
+                    cycle
+                        .plan
+                        .compensate(original, &cycle.heights, limits, cycle.wco)?;
+                let program = Arc::new(
+                    gcode::parse(&generated, self.s.options)
+                        .context("Generated cutting program")?,
+                );
+                let base = self.http.clone();
+                let (tx, rx) = mpsc::channel();
+                self.transfer = Some(rx);
+                self.s.transferring = true;
+                self.s.phase = "Uploading and verifying compensated job".into();
+                thread::spawn(move || {
+                    let result = protocol::upload_file(
+                        &base,
+                        probe::FILE,
+                        program.uploaded.as_bytes(),
+                        |_| {},
+                    )
+                    .map(|info| (info, program));
+                    let _ = tx.send(Transfer::ProbeDone(result));
+                });
+                return Ok(());
+            }
+            Stage::Start => {
+                let last = cycle.plan.samples.last().unwrap().point;
+                let parked = Point {
+                    x: last.x + cycle.wco.x,
+                    y: last.y + cycle.wco.y,
+                    z: limits.travel_z,
+                };
+                ensure!(
+                    position.distance(parked) <= probe::POSITION_EPSILON && !status.probe_active,
+                    "Probe position changed while verifying the cutting file"
+                );
+                let next = self
+                    .compensated
+                    .take()
+                    .context("Compensated file was not verified")?;
+                self.start_cut(probe::FILE)?;
+                self.uncompensated = self.s.program.replace(next);
+                self.s.probing = false;
+                self.probe = None;
+                return Ok(());
+            }
+            _ => {}
+        }
+        let sample = cycle.heights.len();
+        self.s.phase = format!("Probing contours · {}/{}", sample, cycle.plan.samples.len());
+        let (command, target, rate) = match cycle.stage {
+            Stage::Origin => (String::from("$#"), position, 1.0),
+            Stage::Arm => (String::from("G21G90G94G54M5"), position, 1.0),
+            Stage::Raise => (
+                format!("G21G90G94G53G0Z{:.4}", limits.travel_z),
+                Point {
+                    z: limits.travel_z,
+                    ..position
+                },
+                self.s.options.rapid.z * status.rapid_override,
+            ),
+            Stage::Travel => {
+                ensure!(!status.probe_active, "Probe is active before XY travel");
+                let p = cycle.plan.samples[sample].point;
+                let target = Point {
+                    x: p.x + cycle.wco.x,
+                    y: p.y + cycle.wco.y,
+                    z: limits.travel_z,
+                };
+                (
+                    format!(
+                        "G21G90G94G53G1X{:.4}Y{:.4}F{:.4}",
+                        target.x, target.y, limits.travel_feed
+                    ),
+                    target,
+                    limits
+                        .travel_feed
+                        .min(self.s.options.rapid.x)
+                        .min(self.s.options.rapid.y)
+                        * status.feed_override,
+                )
+            }
+            Stage::Touch => {
+                ensure!(
+                    !status.probe_active
+                        && (position.z - limits.travel_z).abs() <= probe::POSITION_EPSILON,
+                    "Probe must be released at the configured travel height before descending"
+                );
+                (
+                    format!(
+                        "G21G90G94G38.2Z{:.4}F{:.4}",
+                        limits.lower_z - cycle.wco.z,
+                        limits.feed
+                    ),
+                    Point {
+                        z: limits.lower_z,
+                        ..position
+                    },
+                    limits.feed * status.feed_override,
+                )
+            }
+            _ => unreachable!(),
+        };
+        let sent = Instant::now();
+        let timeout = Duration::from_secs_f64(
+            (position.distance(target) * 120.0 / rate.max(0.001) + 10.0).clamp(10.0, 900.0),
+        );
+        cycle.wait = Some(probe::Wait {
+            sent,
+            timeout,
+            ack: None,
+            target,
+            trigger: None,
+            origin: None,
+        });
+        self.link
+            .as_mut()
+            .context("Controller disconnected")?
+            .command(&command)?;
+        self.s.console(format!("> {command}"));
+        self.pending = Some((command.into(), sent));
+        Ok(())
+    }
+
     fn action(&mut self, action: Action) -> Result<()> {
+        if self.s.probing {
+            match &action {
+                Action::Stop => return self.stop_probe(),
+                Action::Console(command) if command.trim() == "?" => {}
+                _ => anyhow::bail!("Wait for contour probing to finish or press Stop"),
+            }
+        }
         match action {
+            Action::ProbeSettings(settings) => {
+                self.probe_settings = settings;
+                self.s.probe_reference = false;
+                self.s.probe_points = Arc::default();
+            }
+            Action::ProbeEnabled(enabled) => {
+                ensure!(
+                    !self.s.job && self.uncompensated.is_none(),
+                    "Wait for the current job to finish"
+                );
+                self.s.probe_enabled =
+                    enabled && self.s.program.as_deref().is_some_and(probe::requested);
+                self.s.probe_points = Arc::default();
+            }
+            Action::ProbeReference(confirmed) => {
+                ensure!(
+                    !confirmed
+                        || self.s.connected
+                            && self.s.initialized
+                            && self.s.status.fresh()
+                            && self.s.status.idle()
+                            && self.s.status.position_has_z,
+                    "Confirm the Z reference while the connected controller is idle"
+                );
+                self.s.probe_reference = confirmed;
+            }
             action @ (Action::ListFiles
             | Action::UploadFile { .. }
             | Action::DownloadFile { .. }) => {
@@ -1657,6 +2136,11 @@ impl Worker {
                     "Wait until the controller is idle before opening a file"
                 );
                 let p = gcode::parse(&text, self.s.options)?;
+                if probe::requested(&p) {
+                    probe::Plan::new(&p)?;
+                }
+                self.s.probe_enabled = probe::requested(&p);
+                self.s.probe_points = Arc::default();
                 self.s.name = name;
                 self.s.program = Some(Arc::new(p));
                 self.s.ready = false;
@@ -1697,22 +2181,11 @@ impl Worker {
                     );
                 }
                 self.s.program = Some(Arc::new(parsed));
-                self.realtime(&[0x99])?; // Relay must not inherit an old spindle-speed override.
-                self.queue.push_back("$LocalFS/Run=plasma.nc".into());
-                self.s.job = true;
-                self.s.phase = "Starting".into();
-                self.pending_program_pause = None;
-                self.s.pause_message = None;
-                self.manual_job_hold = false;
-                self.s.error = None;
-                self.tracker = Tracker {
-                    last_feed: self.s.status.feed_override,
-                    last_rapid: self.s.status.rapid_override,
-                    ..Default::default()
-                };
-                self.s.active = None;
-                self.s.timing_uncertain = false;
-                self.pause = PauseState::None;
+                if self.s.probe_enabled {
+                    self.start_probe()?;
+                } else {
+                    self.start_cut("plasma.nc")?;
+                }
             }
             Action::Pause => {
                 ensure!(self.s.connected && self.s.job, "No connected job to pause");
@@ -1830,8 +2303,9 @@ impl Worker {
                 let directions = [
                     if x == 0.0 { 0 } else { x.signum() as i8 },
                     if y == 0.0 { 0 } else { y.signum() as i8 },
+                    0,
                 ];
-                let previous = self.jog.as_ref().map_or([0, 0], ManualJog::directions);
+                let previous = self.jog.as_ref().map_or([0; 3], ManualJog::directions);
                 let presses = std::array::from_fn(|i| {
                     if directions[i] != previous[i] {
                         i32::from(directions[i])
@@ -1868,11 +2342,7 @@ impl Worker {
                 let mut jog = ManualJog::new(self.s.status.wpos, speed, Instant::now());
                 jog.use_override = self.s.jog_override_supported == Some(true);
                 jog.set_speed(speed, boosted);
-                jog.go_to(Point {
-                    x,
-                    y,
-                    z: self.s.status.wpos.z,
-                });
+                jog.go_to_xy(x, y);
                 self.jog = Some(jog);
                 if was_sent {
                     self.begin_jog_restart()?;
@@ -1883,7 +2353,7 @@ impl Worker {
             Action::FinishJog => {
                 if let Some(jog) = &self.jog {
                     let base = jog.speed / if jog.boosted { 4.0 } else { 1.0 };
-                    self.jog_input([0, 0], [0, 0], base, 1.0, jog.boosted)?;
+                    self.jog_input([0; 3], [0; 3], base, 1.0, jog.boosted)?;
                 }
             }
             Action::CancelJog => {
@@ -1906,8 +2376,12 @@ impl Worker {
             }
             Action::SetCoordinate { axis, value } => {
                 ensure!(
-                    matches!(axis, 'X' | 'Y') && value.is_finite(),
+                    matches!(axis, 'X' | 'Y' | 'Z') && value.is_finite(),
                     "Invalid coordinate"
+                );
+                ensure!(
+                    axis != 'Z' || self.s.status.position_has_z,
+                    "The controller has no reported Z position"
                 );
                 self.set_work_coordinates(format!("{axis}{value:.6}"))?;
             }
@@ -2343,8 +2817,8 @@ impl Worker {
     }
     fn jog_input(
         &mut self,
-        directions: [i8; 2],
-        presses: [i32; 2],
+        directions: [i8; 3],
+        presses: [i32; 3],
         speed: f64,
         step: f64,
         boosted: bool,
@@ -2361,6 +2835,10 @@ impl Worker {
                 && step > 0.0
                 && directions.iter().all(|d| (-1..=1).contains(d)),
             "Invalid jog input"
+        );
+        ensure!(
+            (directions[2] == 0 && presses[2] == 0) || self.s.can_jog_z(),
+            "Z jogging needs a reported position and Z acceleration"
         );
         let now = Instant::now();
         let jog = self.jog.get_or_insert_with(|| {
@@ -2390,6 +2868,8 @@ impl Worker {
         };
         if !jog.released() && jog.heartbeat.elapsed() > Duration::from_millis(250)
             || !self.s.can_jog()
+            || (jog.directions()[2] != 0 || (jog.target.z - self.s.status.wpos.z).abs() > 0.01)
+                && !self.s.can_jog_z()
             || self.s.status.torch
         {
             self.action(Action::CancelJog)?;
@@ -2427,13 +2907,18 @@ impl Worker {
                 if jog.sent && jog.cursor.distance(self.s.status.wpos) > lookahead.refill + 0.001 {
                     return Ok(());
                 }
+                let mut axes = String::new();
+                if point.x != jog.cursor.x || point.y != jog.cursor.y {
+                    axes = format!("X{:.5}Y{:.5}", point.x, point.y);
+                }
+                if point.z != jog.cursor.z {
+                    axes.push_str(&format!("Z{:.5}", point.z));
+                }
                 self.queue.push_back(
                     format!(
-                        "$J=G21G90X{:.5}Y{:.5}F{:.1}{}",
-                        point.x,
-                        point.y,
+                        "$J=G21G90{axes}F{:.1}{}",
                         jog.nominal_feed,
-                        if jog.use_override { "P1" } else { "" }
+                        if jog.use_override { "P1" } else { "" },
                     )
                     .into(),
                 );
@@ -2459,6 +2944,7 @@ impl Worker {
         Ok(())
     }
     fn reset_controller(&mut self) -> Result<()> {
+        self.s.probe_reference = false;
         if let Some(lease) = &mut self.jog_override {
             lease.interrupt();
         }
@@ -2828,6 +3314,26 @@ impl Worker {
                             }
                         }
                     }
+                    Transfer::ProbeDone(result) => {
+                        self.transfer = None;
+                        self.s.transferring = false;
+                        if let Some(cycle) = &mut self.probe
+                            && cycle.stage == Stage::Upload
+                        {
+                            match result {
+                                Ok((info, program)) => {
+                                    self.s.free = info.free;
+                                    self.s.phase = "Compensated file verified".into();
+                                    self.compensated = Some(program);
+                                    cycle.stage = Stage::Start;
+                                }
+                                Err(error) => {
+                                    self.clear_probe();
+                                    self.fail(format!("Compensated upload failed: {error:#}"));
+                                }
+                            }
+                        }
+                    }
                     Transfer::Message(message) => self.s.upload = message,
                     Transfer::Done(result) => {
                         self.transfer = None;
@@ -3157,8 +3663,8 @@ mod tests {
         let (_sim, mut worker) = connected_worker();
         worker
             .action(Action::JogInput {
-                directions: [0, 0],
-                presses: [2, 1],
+                directions: [0, 0, 0],
+                presses: [2, 1, 0],
                 speed: 600.0,
                 step: 0.25,
                 boosted: false,
@@ -3190,8 +3696,8 @@ mod tests {
         worker.pending = Some(("$G".into(), Instant::now()));
         worker
             .action(Action::JogInput {
-                directions: [1, 0],
-                presses: [1, 0],
+                directions: [1, 0, 0],
+                presses: [1, 0, 0],
                 speed: 600.0,
                 step: 100.0,
                 boosted: false,
@@ -3203,8 +3709,8 @@ mod tests {
         assert!(worker.queue.is_empty());
         worker
             .action(Action::JogInput {
-                directions: [0, 0],
-                presses: [0, 0],
+                directions: [0, 0, 0],
+                presses: [0, 0, 0],
                 speed: 600.0,
                 step: 100.0,
                 boosted: false,
@@ -3229,8 +3735,8 @@ mod tests {
         worker.pending = Some(("$G".into(), Instant::now()));
         worker
             .action(Action::JogInput {
-                directions: [1, 0],
-                presses: [1, 0],
+                directions: [1, 0, 0],
+                presses: [1, 0, 0],
                 speed: 600.0,
                 step: 1.0,
                 boosted: false,
@@ -3238,8 +3744,8 @@ mod tests {
             .unwrap();
         worker
             .action(Action::JogInput {
-                directions: [0, 0],
-                presses: [0, 0],
+                directions: [0, 0, 0],
+                presses: [0, 0, 0],
                 speed: 600.0,
                 step: 1.0,
                 boosted: false,
@@ -3257,8 +3763,8 @@ mod tests {
         worker.pending = Some(("$G".into(), Instant::now()));
         worker
             .action(Action::JogInput {
-                directions: [1, 1],
-                presses: [1, 1],
+                directions: [1, 1, 0],
+                presses: [1, 1, 0],
                 speed: 600.0,
                 step: 100.0,
                 boosted: false,
@@ -3269,8 +3775,8 @@ mod tests {
         }
         worker
             .action(Action::JogInput {
-                directions: [0, 1],
-                presses: [0, 0],
+                directions: [0, 1, 0],
+                presses: [0, 0, 0],
                 speed: 600.0,
                 step: 100.0,
                 boosted: false,
@@ -3287,8 +3793,8 @@ mod tests {
         let (_sim, mut worker) = connected_worker();
         worker
             .action(Action::JogInput {
-                directions: [1, 1],
-                presses: [1, 1],
+                directions: [1, 1, 0],
+                presses: [1, 1, 0],
                 speed: 600.0,
                 step: 1.0,
                 boosted: false,
@@ -3303,8 +3809,8 @@ mod tests {
         worker.line("<Jog|MPos:11.5,21.5,0>").unwrap();
         worker
             .action(Action::JogInput {
-                directions: [0, 1],
-                presses: [0, 0],
+                directions: [0, 1, 0],
+                presses: [0, 0, 0],
                 speed: 600.0,
                 step: 1.0,
                 boosted: false,
@@ -3326,8 +3832,8 @@ mod tests {
         let (_sim, mut worker) = connected_worker();
         worker
             .action(Action::JogInput {
-                directions: [0, 0],
-                presses: [1, 0],
+                directions: [0, 0, 0],
+                presses: [1, 0, 0],
                 speed: 600.0,
                 step: 1.0,
                 boosted: false,
@@ -3348,8 +3854,8 @@ mod tests {
         assert!(worker.jog.is_none());
         worker
             .action(Action::JogInput {
-                directions: [0, 0],
-                presses: [-1, 0],
+                directions: [0, 0, 0],
+                presses: [-1, 0, 0],
                 speed: 600.0,
                 step: 1.0,
                 boosted: false,
@@ -3522,7 +4028,9 @@ mod tests {
             worker.action(Action::Feed(0x92)).unwrap();
         }
         assert_eq!(worker.s.status.feed_override, 1.0);
-        worker.jog_input([0, 0], [1, 0], 600.0, 1.0, false).unwrap();
+        worker
+            .jog_input([0; 3], [1, 0, 0], 600.0, 1.0, false)
+            .unwrap();
         worker.advance_jog().unwrap();
         assert_eq!(worker.jog_override.as_ref().unwrap().saved, 50);
         worker.line("<Idle|MPos:10,20,0|Ov:25,100,100>").unwrap();
@@ -3571,7 +4079,7 @@ mod tests {
             .unwrap();
         worker.s.ready = true;
         worker
-            .jog_input([0, 0], [1, 0], 600.0, 100.0, false)
+            .jog_input([0; 3], [1, 0, 0], 600.0, 100.0, false)
             .unwrap();
         worker.advance_jog().unwrap();
         assert!(worker.queue.is_empty());
@@ -3627,7 +4135,9 @@ mod tests {
         worker.line("error:36").unwrap();
         assert_eq!(worker.s.jog_override_supported, Some(false));
         assert!(worker.s.error.is_none());
-        worker.jog_input([0, 0], [1, 0], 600.0, 1.0, false).unwrap();
+        worker
+            .jog_input([0; 3], [1, 0, 0], 600.0, 1.0, false)
+            .unwrap();
         worker.advance_jog().unwrap();
         assert!(worker.queue.pop_front().unwrap().ends_with("F600.0"));
         assert!(worker.jog_override.is_none());
@@ -3636,9 +4146,9 @@ mod tests {
     #[test]
     fn jog_input_speed_changes_allow_high_feeds_without_cancelling() {
         let (_sim, mut worker) = connected_worker();
-        for (speed, presses) in [(6000.0, [1, 0]), (24000.0, [0, 0]), (6000.0, [0, 0])] {
+        for (speed, presses) in [(6000.0, [1, 0, 0]), (24000.0, [0; 3]), (6000.0, [0; 3])] {
             worker
-                .jog_input([1, 0], presses, speed, 200.0, false)
+                .jog_input([1, 0, 0], presses, speed, 200.0, false)
                 .unwrap();
             worker.advance_jog().unwrap();
             worker.queue.clear();
