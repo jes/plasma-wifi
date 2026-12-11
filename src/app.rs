@@ -912,6 +912,7 @@ impl App {
             egui::StrokeKind::Inside,
         );
         self.dialogs(root);
+        self.program_pause_dialog(&ctx);
         self.jog_input(&ctx);
     }
     fn wifi_panel(&mut self, ui: &mut egui::Ui) {
@@ -1965,6 +1966,47 @@ impl App {
             ));
         }
     }
+    fn program_pause_dialog(&self, ctx: &egui::Context) {
+        let Some(index) = self.snapshot.pause_message.filter(|_| self.resume_ready()) else {
+            return;
+        };
+        let Some(message) = self
+            .snapshot
+            .program
+            .as_ref()
+            .and_then(|program| program.blocks.get(index))
+            .and_then(|block| block.pause_message.as_deref())
+        else {
+            return;
+        };
+        let mut open = true;
+        egui::Window::new("Program paused")
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .resizable(false)
+            .collapsible(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_width(360.0);
+                egui::ScrollArea::vertical()
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(message).wrap());
+                    });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Resume").clicked() {
+                        self.controller.send(Action::Resume);
+                    }
+                    if ui.button("Dismiss").clicked() {
+                        self.controller.send(Action::DismissPauseMessage(index));
+                    }
+                });
+            });
+        if !open {
+            self.controller.send(Action::DismissPauseMessage(index));
+        }
+    }
+
     fn dialogs(&mut self, root: &mut egui::Ui) {
         let ctx = root.ctx().clone();
         if self.wifi_details {

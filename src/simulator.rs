@@ -40,6 +40,8 @@ struct Machine {
     wco: Point,
     torch: bool,
     held: bool,
+    program_hold: bool,
+    pause_feedback: Option<String>,
     hold_until: Option<Instant>,
     alarm: Option<u8>,
     override_stopped: bool,
@@ -263,6 +265,12 @@ impl Machine {
                 block.path[i].lerp(block.path[(i + 1).min(block.path.len() - 1)], f - i as f64);
         }
         if self.block_seconds >= duration {
+            if block.program_pause {
+                self.held = true;
+                self.hold_until = None;
+                self.program_hold = true;
+                self.pause_feedback = block.pause_message.clone();
+            }
             // FluidNC synchronizes M2/M30 with physical completion, then
             // resets the override registers before ending the file.
             if code.split('M').skip(1).any(|word| {
@@ -388,6 +396,8 @@ impl Machine {
                     self.block = 0;
                     self.block_seconds = 0.0;
                     self.complete = false;
+                    self.program_hold = false;
+                    self.pause_feedback = None;
                     return String::new();
                 }
                 Err(_) => return "error:20\n".into(),
@@ -661,6 +671,9 @@ fn telnet_client(mut stream: TcpStream, state: Arc<Mutex<Machine>>) -> Result<()
                 interval = None;
                 stream.write_all(b"Grbl 4.1 [FluidNC v4.1.1 simulator]\n")?;
             }
+            if run_pending && let Some(message) = m.pause_feedback.take() {
+                writeln!(stream, "[MSG:INFO: MSG,{message}]")?;
+            }
             // FluidNC auto-reports periodically during motion, but in Idle only
             // reports changes. Explicit ? queries still produce sparse reports.
             if interval.is_some_and(|interval| {
@@ -708,6 +721,9 @@ fn telnet_client(mut stream: TcpStream, state: Arc<Mutex<Machine>>) -> Result<()
         };
         for &byte in &buffer[..count] {
             let mut m = state.lock().unwrap();
+            if run_pending && let Some(message) = m.pause_feedback.take() {
+                writeln!(stream, "[MSG:INFO: MSG,{message}]")?;
+            }
             match byte {
                 b'?' => stream.write_all(m.status(interval.is_some()).as_bytes())?,
                 b'!' => {
@@ -718,14 +734,16 @@ fn telnet_client(mut stream: TcpStream, state: Arc<Mutex<Machine>>) -> Result<()
                 }
                 b'~' => {
                     m.held = false;
+                    m.program_hold = false;
                 }
                 0x9e => {
                     if m.held {
                         m.override_stopped = !m.override_stopped;
+                        let block = if m.program_hold { m.block - 1 } else { m.block };
                         m.torch = !m.override_stopped
                             && m.program
                                 .as_ref()
-                                .and_then(|p| p.blocks.get(m.block))
+                                .and_then(|p| p.blocks.get(block))
                                 .is_some_and(|b| b.torch);
                     }
                 }
@@ -738,6 +756,8 @@ fn telnet_client(mut stream: TcpStream, state: Arc<Mutex<Machine>>) -> Result<()
                     m.program = None;
                     m.stream.clear();
                     m.held = false;
+                    m.program_hold = false;
+                    m.pause_feedback = None;
                     m.torch = false;
                     m.override_stopped = false;
                     m.jogs.clear();

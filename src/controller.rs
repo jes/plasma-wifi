@@ -27,6 +27,7 @@ pub enum Action {
     Run,
     Pause,
     Resume,
+    DismissPauseMessage(usize),
     Stop,
     Unlock,
     Console(String),
@@ -116,6 +117,7 @@ pub struct Snapshot {
     pub feed_override_pending: bool,
     pub job: bool,
     pub phase: String,
+    pub pause_message: Option<usize>,
     pub elapsed: f64,
     pub remaining: f64,
     pub coefficient: f64,
@@ -158,6 +160,7 @@ impl Default for Snapshot {
             feed_override_pending: false,
             job: false,
             phase: String::new(),
+            pause_message: None,
             elapsed: 0.0,
             remaining: 0.0,
             coefficient: 1.0,
@@ -522,6 +525,8 @@ struct Worker {
     need_verify: bool,
     failed_transfer: bool,
     pause: PauseState,
+    pending_program_pause: Option<usize>,
+    manual_job_hold: bool,
     tracker: Tracker,
     last_tick: Instant,
     jog: Option<ManualJog>,
@@ -583,6 +588,8 @@ impl Worker {
             need_verify: false,
             failed_transfer: false,
             pause: PauseState::None,
+            pending_program_pause: None,
+            manual_job_hold: false,
             tracker: Tracker {
                 last_feed: 1.0,
                 last_rapid: 1.0,
@@ -811,6 +818,9 @@ impl Worker {
         self.s.ready = false;
         self.s.status.state = "Disconnected".into();
         self.s.phase = "Reconnecting…".into();
+        self.pending_program_pause = None;
+        self.s.pause_message = None;
+        self.manual_job_hold = false;
         self.s.log(message);
         self.s.files.clear();
         self.queue.clear();
@@ -1117,6 +1127,23 @@ impl Worker {
     }
     fn line(&mut self, line: &str) -> Result<()> {
         self.s.console(line);
+        if self.s.job
+            && self.stopping.is_none()
+            && let Some(n) = line
+                .strip_prefix("[MSG:INFO: MSG,")
+                .and_then(|text| text.strip_prefix(gcode::PAUSE_MARKER))
+                .and_then(|text| text.strip_suffix(']'))
+                .and_then(|text| text.parse::<usize>().ok())
+            && let Some(index) = n.checked_sub(1)
+            && self
+                .s
+                .program
+                .as_ref()
+                .and_then(|p| p.blocks.get(index))
+                .is_some_and(|block| block.program_pause)
+        {
+            self.pending_program_pause = Some(index);
+        }
         if line.starts_with('<') {
             // Status positions cannot be interpreted until Report/Inches is known.
             if !self.got_units {
@@ -1191,13 +1218,27 @@ impl Worker {
                 self.s.options.start = self.s.status.wpos;
                 self.s.options.wco = self.s.status.wco;
             }
-            if self.s.status.state.starts_with("Hold")
+            let holding = self.s.status.state.starts_with("Hold");
+            let was_holding = previous_state.starts_with("Hold");
+            if !holding {
+                self.s.pause_message = None;
+                if was_holding {
+                    self.manual_job_hold = false;
+                }
+            }
+            // The marker can arrive before motion stops. A new marker also
+            // identifies a second M0 even if polling never saw Run between holds.
+            let marked_pause = !self.manual_job_hold && self.pending_program_pause.is_some();
+            if holding
                 && matches!(self.pause, PauseState::None)
                 && self.s.job
-                && !previous_state.starts_with("Hold")
+                && self.stopping.is_none()
+                && (!was_holding || marked_pause)
             {
-                // A programmed M0/M1 is treated like a UI pause, including torch-off.
                 self.pause = PauseState::Holding;
+                if marked_pause {
+                    self.s.pause_message = self.pending_program_pause.take();
+                }
             }
             if self.s.job {
                 if let Some(p) = &self.s.program {
@@ -1660,6 +1701,9 @@ impl Worker {
                 self.queue.push_back("$LocalFS/Run=plasma.nc".into());
                 self.s.job = true;
                 self.s.phase = "Starting".into();
+                self.pending_program_pause = None;
+                self.s.pause_message = None;
+                self.manual_job_hold = false;
                 self.s.error = None;
                 self.tracker = Tracker {
                     last_feed: self.s.status.feed_override,
@@ -1674,6 +1718,7 @@ impl Worker {
                 ensure!(self.s.connected && self.s.job, "No connected job to pause");
                 self.realtime(&[protocol::HOLD])?;
                 self.pause = PauseState::Holding;
+                self.manual_job_hold = true;
                 self.s.phase = "Holding motion…".into();
             }
             Action::Resume => {
@@ -1698,6 +1743,13 @@ impl Worker {
                     _ => {
                         anyhow::bail!("Wait until the torch-off state is confirmed before resuming")
                     }
+                }
+                self.s.pause_message = None;
+                self.manual_job_hold = false;
+            }
+            Action::DismissPauseMessage(index) => {
+                if self.s.pause_message == Some(index) {
+                    self.s.pause_message = None;
                 }
             }
             Action::Stop => {
@@ -1906,7 +1958,10 @@ impl Worker {
                         self.s.console("> ?");
                         self.console_realtime(b'?')?;
                     }
-                    "!" => self.console_realtime(protocol::HOLD)?,
+                    "!" => {
+                        self.console_realtime(protocol::HOLD)?;
+                        self.manual_job_hold = self.s.job;
+                    }
                     "~" => self.console_realtime(protocol::RESUME)?,
                     _ => {
                         ensure!(
@@ -2020,6 +2075,10 @@ impl Worker {
         Ok(())
     }
     fn advance_pause(&mut self) -> Result<()> {
+        if !self.s.job || self.stopping.is_some() {
+            self.pending_program_pause = None;
+            self.s.pause_message = None;
+        }
         if !self.s.connected {
             return Ok(());
         }

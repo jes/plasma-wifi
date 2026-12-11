@@ -59,6 +59,8 @@ pub struct Block {
     pub n: usize,
     pub source: usize,
     pub code: String,
+    pub program_pause: bool,
+    pub pause_message: Option<String>,
     pub path: Vec<Point>,
     pub rapid: bool,
     pub torch: bool,
@@ -66,7 +68,17 @@ pub struct Block {
     pub before: TimeParts,
 }
 
+pub const PAUSE_MARKER: &str = "PW0:";
+
 impl Block {
+    fn upload_suffix(&self) -> String {
+        if self.program_pause {
+            format!("(MSG,{PAUSE_MARKER}{})", self.n)
+        } else {
+            String::new()
+        }
+    }
+
     /// Project onto the sampled path, including helical Z distance.
     pub fn fraction_after(&self, position: Point, minimum: f64) -> f64 {
         let total: f64 = self.path.windows(2).map(|p| p[0].distance(p[1])).sum();
@@ -301,6 +313,30 @@ fn passthrough_code(line: &str) -> String {
     line.to_owned()
 }
 
+fn pause_message(mut line: &str) -> Option<String> {
+    let mut messages = Vec::new();
+    while let Some((before, comment)) = line.split_once('(') {
+        if before.contains(';') {
+            break;
+        }
+        let Some((comment, rest)) = comment.split_once(')') else {
+            break;
+        };
+        line = rest;
+        if let Some((tag, message)) = comment
+            .trim_start()
+            .split_once(|c: char| c == ',' || c.is_ascii_whitespace())
+            && tag.eq_ignore_ascii_case("MSG")
+        {
+            let message = message.trim();
+            if !message.is_empty() {
+                messages.push(message);
+            }
+        }
+    }
+    (!messages.is_empty()).then(|| messages.join("\n"))
+}
+
 struct Parser {
     opts: ParseOptions,
     position: Point,
@@ -371,8 +407,19 @@ pub fn parse(original: &str, opts: ParseOptions) -> Result<Program> {
                 source + 1
             ));
         }
+        let executable = !p.ended;
         p.process(&w, source)
             .with_context(|| format!("Line {}", source + 1))?;
+        if executable && w.iter().any(|word| word.letter == 'M' && word.value == 0.0) {
+            let block = p.blocks.last_mut().unwrap();
+            block.program_pause = true;
+            block.pause_message = pause_message(line);
+            ensure!(
+                block.code.len() + block.upload_suffix().len() + 16 < 240,
+                "Line {}: pause block is too long for the controller input buffer",
+                source + 1
+            );
+        }
     }
     ensure!(
         !p.blocks.is_empty(),
@@ -381,7 +428,7 @@ pub fn parse(original: &str, opts: ParseOptions) -> Result<Program> {
     let uploaded = p
         .blocks
         .iter()
-        .map(|b| format!("N{}{}\n", b.n, b.code))
+        .map(|b| format!("N{}{}{}\n", b.n, b.code, b.upload_suffix()))
         .collect();
     Ok(Program {
         max_source_columns: source_lines
@@ -662,6 +709,8 @@ impl Parser {
             n: self.blocks.len() + 1,
             source,
             code,
+            program_pause: false,
+            pause_message: None,
             path: if self.ended { Vec::new() } else { path },
             rapid,
             torch: self.spindle && self.speed > 0.0,
